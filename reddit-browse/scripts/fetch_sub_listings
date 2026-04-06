@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+RUN="$REPO_ROOT/.cursor/skills/reddit-get-json/scripts/run"
+
+usage() {
+  echo "Usage: $0 [--sort SORT]... SUB [SUB ...]" >&2
+  echo "  Fetches r/SUB for each SORT (default: hot new best top rising), merges posts," >&2
+  echo "  dedupes by permalink (max num_comments), prints JSON array to stdout." >&2
+  echo "  Run from any cwd; paths are resolved from this script's location." >&2
+  exit 1
+}
+
+SORTS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      ;;
+    --sort)
+      shift
+      [[ $# -gt 0 ]] || usage
+      SORTS+=("$1")
+      shift
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [[ $# -lt 1 ]]; then
+  usage
+fi
+
+SUBS=("$@")
+
+if [[ ${#SORTS[@]} -eq 0 ]]; then
+  SORTS=(hot new best top rising)
+fi
+
+normalize_sub() {
+  local s="$1"
+  s="${s#r/}"
+  s="${s#R/}"
+  if [[ ! "$s" =~ ^[A-Za-z0-9_]+$ ]]; then
+    echo "Invalid subreddit name: $1" >&2
+    exit 1
+  fi
+  printf '%s' "$s"
+}
+
+TMP=
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+merged_per_sub=()
+for raw in "${SUBS[@]}"; do
+  sub="$(normalize_sub "$raw")"
+  chunk_files=()
+  for sort in "${SORTS[@]}"; do
+    if [[ ! "$sort" =~ ^(hot|new|best|top|rising)$ ]]; then
+      echo "Invalid sort: $sort (use hot, new, best, top, or rising)" >&2
+      exit 1
+    fi
+    chunk="$TMP/${sub}_${sort}.json"
+    "$RUN" --normalize --attrib "source:${sort}" --filter "subreddit:eq:${sub}" "https://www.reddit.com/r/${sub}/${sort}/" >"$chunk"
+    chunk_files+=("$chunk")
+  done
+  sub_out="$TMP/${sub}_posts.json"
+  jq -s 'add' "${chunk_files[@]}" | jq '[.[] | select(.type == "post")]' >"$sub_out"
+  merged_per_sub+=("$sub_out")
+done
+
+jq -s 'add' "${merged_per_sub[@]}" \
+  | jq '
+    sort_by(-(.num_comments // 0))
+    | group_by(.permalink)
+    | map(max_by(.num_comments))
+    | sort_by(-(.num_comments // 0))
+  '

@@ -5,6 +5,9 @@ import sys
 
 import requests
 
+NUMERIC_OPS = {"gt", "lt", "gte", "lte", "eq", "ne"}
+TEXT_OPS = {"eq", "ne", "includes"}
+
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
@@ -33,10 +36,209 @@ def _fetch_one(url):
     return r.json()
 
 
+# -- flatten --
+
+def _flatten_obj(obj, flat_list):
+    if isinstance(obj, dict):
+        if "id" in obj and "name" in obj:
+            obj["type"] = obj["name"].split("_")[0]
+            flat_list.append(obj)
+        for key in list(obj.keys()):
+            if key in ("children", "replies"):
+                _flatten_obj(obj[key], flat_list)
+                del obj[key]
+            else:
+                _flatten_obj(obj[key], flat_list)
+    elif isinstance(obj, list):
+        for item in obj:
+            _flatten_obj(item, flat_list)
+
+
+def _flatten(data):
+    flat_list = []
+    _flatten_obj(data, flat_list)
+    return flat_list
+
+
+# -- normalize --
+
+_ALLOWED_KEYS = {
+    "id", "kind", "name", "type", "parent_id", "created_utc", "created",
+    "selftext", "title", "likes", "body", "score", "ups", "downs",
+    "url", "permalink", "num_comments", "subreddit", "sentiment_score",
+    "author",
+}
+
+
+def _pick_keys(obj):
+    if isinstance(obj, dict):
+        return {k: v for k, v in obj.items() if k in _ALLOWED_KEYS}
+    return obj
+
+
+def _check_required(data):
+    required = ("id", "type", "name", "permalink", "created_utc")
+    if not all(k in data for k in required):
+        return False
+    if data["type"] == "t3":
+        if "title" not in data or ("selftext" not in data and "body" not in data):
+            return False
+    elif data["type"] == "t1":
+        if "body" not in data or "parent_id" not in data:
+            return False
+    if "body" not in data and "selftext" not in data:
+        return False
+    return True
+
+
+def _normalize_one(data):
+    if not _check_required(data):
+        return None
+    n = {
+        "source_id": data.get("id"),
+        "type": "post" if data.get("type") == "t3" else "comment" if data.get("type") == "t1" else "other",
+        "name": data.get("name"),
+        "title": data.get("title"),
+        "body": data.get("body") or data.get("selftext"),
+        "subreddit": data.get("subreddit"),
+        "permalink": data.get("permalink"),
+        "url": data.get("url"),
+        "parent_id": data.get("parent_id"),
+        "ups": data.get("ups"),
+        "downs": data.get("downs"),
+        "score": data.get("score"),
+        "likes": data.get("likes"),
+        "created": int(data.get("created_utc")),
+        "sentiment_score": data.get("sentiment_score"),
+        "num_comments": data.get("num_comments"),
+        "author": data.get("author"),
+    }
+    return {k: v for k, v in n.items() if v is not None}
+
+
+def _normalize(flat_list, extra_attrs):
+    out = []
+    for obj in flat_list:
+        obj = _pick_keys(obj)
+        result = _normalize_one(obj)
+        if result is not None:
+            if extra_attrs:
+                result = {**result, **extra_attrs}
+            out.append(result)
+    return out
+
+
+def _parse_attrib(value):
+    out = {}
+    if not value or not value.strip():
+        return out
+    for part in value.split():
+        if ":" not in part:
+            continue
+        key, _, val = part.partition(":")
+        key, val = key.strip(), val.strip()
+        if key and val:
+            out[key] = val
+    return out
+
+
+def _parse_filter(spec):
+    parts = spec.split(":", 2)
+    if len(parts) != 3:
+        raise ValueError("Filter must be key:op:value, got: %s" % spec)
+    key, op, value = parts[0].strip(), parts[1].strip().lower(), parts[2]
+    if not key:
+        raise ValueError("Filter key cannot be empty: %s" % spec)
+    if op not in NUMERIC_OPS and op not in TEXT_OPS:
+        raise ValueError("Unknown op '%s', use: gt, lt, gte, lte, eq, ne, includes" % op)
+    return key, op, value
+
+
+def _to_num(val):
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        try:
+            return float(val)
+        except ValueError:
+            return None
+    return None
+
+
+def _matches(obj, key, op, filter_value, case_sensitive):
+    if key not in obj:
+        return False
+    obj_val = obj[key]
+    if obj_val is None:
+        return False
+    if op in {"gt", "lt", "gte", "lte"}:
+        obj_num = _to_num(obj_val)
+        filter_num = _to_num(filter_value)
+        if obj_num is None or filter_num is None:
+            return False
+        if op == "gt":
+            return obj_num > filter_num
+        if op == "lt":
+            return obj_num < filter_num
+        if op == "gte":
+            return obj_num >= filter_num
+        if op == "lte":
+            return obj_num <= filter_num
+    obj_str = str(obj_val)
+    fv = filter_value if case_sensitive else filter_value.lower()
+    ov = obj_str if case_sensitive else obj_str.lower()
+    if op == "eq":
+        return ov == fv
+    if op == "ne":
+        return ov != fv
+    if op == "includes":
+        return fv in ov
+    return False
+
+
+def _filter_normalized(objects, filter_specs, case_sensitive):
+    parsed = []
+    for spec in filter_specs:
+        parsed.append(_parse_filter(spec))
+    result = []
+    for obj in objects:
+        if not isinstance(obj, dict):
+            continue
+        if all(_matches(obj, k, o, v, case_sensitive) for k, o, v in parsed):
+            result.append(obj)
+    return result
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Fetch Reddit JSON from one or more URLs (no cache)")
+    parser = argparse.ArgumentParser(description="Fetch Reddit JSON from one or more URLs")
     parser.add_argument("urls", nargs="+", type=str, help="Reddit URL(s) to fetch data from")
+    parser.add_argument("--flatten", action="store_true", help="Flatten nested Reddit JSON into a flat array")
+    parser.add_argument("--normalize", action="store_true", help="Normalize to clean schema (implies --flatten)")
+    parser.add_argument("--attrib", type=str, default="", help="Space-separated key:value pairs added to each object (requires --flatten or --normalize)")
+    parser.add_argument(
+        "--filter",
+        action="append",
+        dest="filters",
+        metavar="KEY:OP:VALUE",
+        help="Filter normalized objects (repeatable, AND). Requires --normalize. Ops: gt, lt, gte, lte, eq, ne, includes",
+    )
+    parser.add_argument(
+        "--case-sensitive",
+        action="store_true",
+        help="Case-sensitive text matching for --filter (default: case-insensitive)",
+    )
     args = parser.parse_args()
+
+    if args.filters and not args.normalize:
+        parser.error("--filter requires --normalize")
+
+    if args.attrib and not args.flatten and not args.normalize:
+        parser.error("--attrib requires --flatten or --normalize")
+
+    if args.normalize:
+        args.flatten = True
+
+    extra_attrs = _parse_attrib(args.attrib)
 
     results = []
     for url in args.urls:
@@ -54,6 +256,21 @@ def main():
         sys.exit(1)
 
     out = results[0] if len(results) == 1 else results
+
+    if args.flatten:
+        out = _flatten(out)
+
+    if args.normalize:
+        out = _normalize(out, extra_attrs)
+    elif extra_attrs and args.flatten:
+        out = [{**obj, **extra_attrs} if isinstance(obj, dict) else obj for obj in out]
+
+    if args.filters:
+        try:
+            out = _filter_normalized(out, args.filters, args.case_sensitive)
+        except ValueError as e:
+            parser.error(str(e))
+
     try:
         print(json.dumps(out))
     except BrokenPipeError:
